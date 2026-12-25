@@ -1,6 +1,4 @@
 from pathlib import Path
-from tempfile import TemporaryFile
-import shutil
 import joblib
 import pandas as pd
 from flask import Flask, request, render_template_string
@@ -8,20 +6,29 @@ from flask import Flask, request, render_template_string
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 16384
 root = Path(__file__).resolve().parent
-# Reassemble only our bundled model. Never load user-provided pickle files.
-with TemporaryFile() as f:
-    for i in range(3):
-        with (root / f'model.part{i:02d}').open('rb') as part:
-            shutil.copyfileobj(part, f)
-    f.seek(0)
-    model = joblib.load(f)
-model[-1].n_jobs = 1
-# Release temporary decompression buffers on Linux.
-import ctypes
-import sys
-trim = getattr(ctypes.CDLL(None), "malloc_trim", None) if sys.platform == "linux" else None
-if trim:
-    trim(0)
+# Compact inference: retain every tree and its original leaf probabilities.
+import numpy as np
+from threading import Lock
+preprocessor = joblib.load(root / 'preprocessor.joblib')
+classes = np.array(['Good', 'Poor', 'Standard'])
+lock = Lock()
+
+def predict(frame):
+    x = np.asarray(preprocessor.transform(frame), dtype=np.float32)[0]
+    total = np.zeros(3, dtype=np.float64)
+    with lock:
+        for k in range(4):
+            with np.load(root / f'forest{k}.npz', allow_pickle=False) as archive:
+                for i in range(k*25, (k+1)*25):
+                    nodes = archive[f'n{i}']
+                    thresholds = archive[f't{i}']
+                    j = 0
+                    while nodes[j, 0] != -1:
+                        left, right, feature, missing = nodes[j]
+                        v = x[feature]
+                        j = left if (missing if np.isnan(v) else v <= thresholds[j]) else right
+                    total += archive[f'v{i}'][j]
+    return classes[np.argmax(total)]
 
 bounds = {
     'Annual_Income':(0,300000), 'Monthly_Inhand_Salary':(0,30000),
@@ -35,7 +42,7 @@ bounds = {
 }
 cats = ['Credit_Mix','Payment_of_Min_Amount','Payment_Behaviour']
 bounds['History_months'] = (0,1200)
-choices = dict(zip(cats,model[0].named_transformers_['category'].categories_))
+choices = dict(zip(cats,preprocessor.named_transformers_['category'].categories_))
 defaults = dict(zip(bounds,[48000,3500,4,5,12,2,10,4,6,3,1250,30,180,120,420,108]))
 defaults.update(Credit_Mix='Standard',Payment_of_Min_Amount='No',
                 Payment_Behaviour='Low_spent_Medium_value_payments')
@@ -66,7 +73,7 @@ def home():
         else:
             income = row['Annual_Income']
             row['Debt_to_income'] = row['Outstanding_Debt']/income if income else float('nan')
-            result = model.predict(pd.DataFrame([row],columns=model.feature_names_in_))[0]
+            result = predict(pd.DataFrame([row],columns=preprocessor.feature_names_in_))
     return render_template_string(page, bounds=bounds, choices=choices, values=values,
                                   counts=counts, result=result, error=error), 400 if error else 200
 
